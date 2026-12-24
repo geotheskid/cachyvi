@@ -11,3 +11,4 @@ venv/
 *.sha256
 .mypy_cache/
 .pytest_cache/
+AppDir/

@@ -1,63 +1,32 @@
 #!/usr/bin/env python3
-"""CachyVI — NVIDIA Linux Launcher for GTA VI."""
+"""CachyVI launcher script. Also the PyInstaller entry point."""
 
+import importlib.util
+import os
 import sys
-import traceback
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
+# realpath, so it works through a symlink such as ~/.local/bin/cachyvi
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+PACKAGES = {"PySide6": "pyside6", "psutil": "python-psutil", "packaging": "python-packaging"}
 
 
-def _check_dependencies():
-    """Check required Python packages before launch."""
-    missing = []
-    for pkg, import_name in [
-        ("PySide6", "PySide6.QtWidgets"),
-        ("psutil", "psutil"),
-        ("GPUtil", "GPUtil"),
-        ("py-cpuinfo", "cpuinfo"),
-        ("Pillow", "PIL"),
-        ("toml", "toml"),
-        ("requests", "requests"),
-        ("packaging", "packaging"),
-    ]:
-        try:
-            __import__(import_name)
-        except ImportError:
-            missing.append(pkg)
-    return missing
+def main() -> int:
+    missing = [] if getattr(sys, "frozen", False) else [pkg for name, pkg in PACKAGES.items() if importlib.util.find_spec(name) is None]
+    if missing:
+        print("CachyVI needs a few packages. On CachyOS or Arch, run:\n"
+              f"  sudo pacman -S {' '.join(missing)}\n"
+              "Or use the AppImage, which includes everything:\n"
+              "  https://github.com/geotheskid/cachyvi/releases/latest", file=sys.stderr)
+        return 1
+    if "--version" in sys.argv:
+        from src import APP_VERSION
+        print(APP_VERSION)
+        return 0
+    from src.ui.app import main as run
+    run()
+    return 0
 
 
 if __name__ == "__main__":
-    missing = _check_dependencies()
-    if missing:
-        print("=" * 60)
-        print("  CachyVI — Missing Dependencies")
-        print("=" * 60)
-        print()
-        print("  The following packages are required but not installed:")
-        print()
-        for pkg in missing:
-            print(f"    - {pkg}")
-        print()
-        print("  Install them with:")
-        print(f"    pip install {' '.join(missing)}")
-        print()
-        print("  Or install all at once:")
-        print("    pip install -r requirements.txt")
-        print("=" * 60)
-        sys.exit(1)
-
-    try:
-        from src.launcher.gui import main
-        main()
-    except Exception as e:
-        print("=" * 60)
-        print("  CachyVI — Fatal Error")
-        print("=" * 60)
-        traceback.print_exc()
-        print("=" * 60)
-        print("  If this persists, file an issue at:")
-        print("  https://github.com/geotheskid/cachyvi/issues")
-        print("=" * 60)
-        sys.exit(1)
+    sys.exit(main())

@@ -1,54 +1,53 @@
 # CachyVI
 
-**The definitive GTA VI launcher for Linux — built for NVIDIA GPUs.**
+A Proton game launcher for Linux PCs with NVIDIA graphics cards.
 
-CachyVI is an open-source Linux launcher and compatibility layer that runs your legal copy of GTA VI natively on NVIDIA hardware. Forked from the concepts behind PengVIn (AMD-only) and linux-native (nativ64), CachyVI is purpose-built for NVIDIA GPUs with full Vulkan, DLSS, and ray tracing support.
+![CachyVI's home screen](docs/home.png)
 
-## Features
+Pick the `.exe` of a Windows game you own and press Play. CachyVI finds the best Proton on your system, sets up DLSS, HDR and the shader cache, and tells you in plain words if something goes wrong.
 
-- **NVIDIA-First Vulkan Renderer** — Direct NVIDIA Vulkan ICD targeting, shader cache management, and driver-specific optimizations
-- **DLSS 4 Integration** — Super Resolution, Ray Reconstruction, Frame Generation (DLSS-G), and Multi Frame Generation
-- **Full Ray Tracing** — Hardware RT with NVIDIA-specific BVH acceleration and denoiser paths
-- **Launcher GUI** — Modern dark-themed launcher with tabs for Play, Settings, Mods, Benchmarks, Hardware, Saves, and Texture Cache
-- **Mod Support** — Load, toggle, and manage mods with per-mod settings and profiles
-- **Benchmark Suite** — Run benchmarks with history tracking, comparison charts, and exportable reports
-- **Hardware Inspector** — Full GPU/CPU info, Vulkan capabilities, memory, Resizable BAR detection
-- **Texture Cache** — Configurable decompressed texture cache (up to 200GB) for faster load times
-- **Save Manager** — Backup, restore, and browse save files with metadata
-- **Profile System** — Multiple graphics/settings profiles with quick switching
-- **Game Path Detection** — Auto-detect or manually set your GTA VI install location
-- **CachyOS Optimized** — Tuned for CachyOS kernel and scheduler, works on any modern Linux distro
+## What it does
 
-## Requirements
+- **Play:** starts games in the Steam runtime through [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher), or with Proton directly if umu isn't installed.
+- **NVIDIA settings:** DLSS, newest DLSS model, Smooth Motion, ray tracing, HDR and shader cache size. Save them as profiles.
+- **Mods:** copied in when you press Play, removed when the game closes. Your original files are always put back.
+- **Performance:** real frame rates from your own sessions, recorded by MangoHud.
+- **Saves:** automatic backups before you play, with one-click restore.
+- **System:** live GPU readings and a check of everything you need, with install commands.
+- **Remote Play:** shortcuts for streaming from your own Xbox or PlayStation.
 
-- x86-64 CPU with AVX2
-- NVIDIA GPU (GTX 1000 series or newer, RTX recommended)
-- NVIDIA proprietary driver 550+ (560+ for full RT)
-- glibc 2.39+
-- Vulkan 1.3+ capable system
-- Python 3.11+ with PySide6
-- Legal copy of GTA VI game files
+## What it doesn't do
 
-## Quick Start
+CachyVI runs Windows PC games. It can't run console builds, and it doesn't include or download any game. GTA VI has no PC version yet. If you own it on console, use Remote Play.
 
-```bash
-# Clone
+## Install
+
+Download `CachyVI-x86_64.AppImage` from the [latest release](https://github.com/geotheskid/cachyvi/releases/latest), make it executable and open it. It updates itself.
+
+On CachyOS, this installs everything it can use:
+
+```sh
+sudo pacman -S proton-cachyos umu-launcher mangohud gamemode vulkan-tools
+```
+
+### From source
+
+```sh
 git clone https://github.com/geotheskid/cachyvi.git
 cd cachyvi
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Run
-python -m cachyvi
+sudo pacman -S pyside6 python-psutil python-packaging
+./scripts/install.sh
 ```
+
+## Develop
+
+```sh
+pip install -r requirements.txt pytest
+python -m pytest tests
+```
+
+To release, change `APP_VERSION` in `src/__init__.py` and push a matching tag, such as `v1.2.0`. GitHub tests it, builds the AppImage and publishes it.
 
 ## License
 
-GPLv3 — See LICENSE for details.
-
-## Credits
-
-- Inspired by [PengVIn](https://git.gtahub.st/Panzanella/PengVIn) and [linux-native (nativ64)](https://git.gtahub.st/Panzanella/linux-native)
-- NVIDIA Vulkan extensions and DLSS SDK
-- The Linux gaming community
+GPLv3. The Saira Condensed and Figtree fonts use the SIL Open Font License. CachyVI isn't connected to NVIDIA, Valve, Rockstar Games or CachyOS.

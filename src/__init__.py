@@ -1,6 +1,5 @@
-"""CachyVI — GTA VI Linux Launcher for NVIDIA GPUs."""
-__version__ = "1.0.2"
-__app_name__ = "CachyVI"
+"""CachyVI: a Proton game launcher for NVIDIA GPUs on Linux."""
 
-APP_NAME = __app_name__
-APP_VERSION = __version__
+APP_NAME = "CachyVI"
+APP_VERSION = "1.1.0"
+__version__ = APP_VERSION

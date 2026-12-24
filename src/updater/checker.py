@@ -2,14 +2,10 @@
 
 import os
 import sys
-import stat
-import shutil
 import hashlib
-import tempfile
 import subprocess
 import json
 import urllib.request
-import urllib.error
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Callable
@@ -21,6 +17,10 @@ GITHUB_OWNER = "geotheskid"
 GITHUB_REPO = "cachyvi"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases"
 APPIMAGE_ASSET_NAME = "CachyVI-x86_64.AppImage"
+
+
+class UpdateError(Exception):
+    """An update problem worded for the user."""
 
 
 @dataclass
@@ -59,7 +59,7 @@ def check_for_update(include_prerelease: bool = False) -> Optional[ReleaseInfo]:
             release = releases[0]
         else:
             release = _fetch_json(f"{GITHUB_API}/latest")
-    except (urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError, KeyError):
+    except (OSError, ValueError, KeyError):
         return None
 
     tag = release.get("tag_name", "")
@@ -95,104 +95,83 @@ def download_update(
     release: ReleaseInfo,
     dest_dir: Path = None,
     on_progress: Callable[[int, int], None] = None,
-) -> Optional[Path]:
-    """Download the AppImage from a release. Returns path to downloaded file."""
+) -> Path:
+    """Download and verify the AppImage. Raises UpdateError with a readable reason."""
     if not release.appimage_url:
-        return None
+        raise UpdateError("This release has no AppImage yet. Try again in a few minutes.")
+    if not release.sha256_url:
+        raise UpdateError("This release has no checksum, so it can't be verified.")
 
-    if dest_dir is None:
-        dest_dir = Path(tempfile.mkdtemp(prefix="cachyvi_update_"))
+    dest_dir = dest_dir or install_target().parent
     dest_dir.mkdir(parents=True, exist_ok=True)
-
-    dest_file = dest_dir / APPIMAGE_ASSET_NAME
-
+    # Same folder as the installed copy, so the final swap is one atomic rename.
+    dest_file = dest_dir / f".{APPIMAGE_ASSET_NAME}.new"
+    headers = {"User-Agent": f"CachyVI/{APP_VERSION}"}
+    digest = hashlib.sha256()
     try:
-        req = urllib.request.Request(
-            release.appimage_url,
-            headers={"User-Agent": f"CachyVI/{APP_VERSION}"},
-        )
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            total = int(resp.headers.get("Content-Length", 0))
-            downloaded = 0
-            block_size = 65536
+        req = urllib.request.Request(release.sha256_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            expected = resp.read().decode().split()[0].lower()
 
-            with open(dest_file, "wb") as f:
-                while True:
-                    chunk = resp.read(block_size)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if on_progress and total > 0:
-                        on_progress(downloaded, total)
-    except (urllib.error.URLError, OSError):
-        if dest_file.exists():
-            dest_file.unlink()
-        return None
+        req = urllib.request.Request(release.appimage_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as resp, open(dest_file, "wb") as f:
+            total = int(resp.headers.get("Content-Length") or release.appimage_size or 0)
+            done = 0
+            while chunk := resp.read(1 << 18):
+                f.write(chunk)
+                digest.update(chunk)
+                done += len(chunk)
+                if on_progress and total:
+                    on_progress(done, total)
+    except (OSError, IndexError) as e:
+        dest_file.unlink(missing_ok=True)
+        raise UpdateError(f"The download failed: {e}") from e
 
-    # Verify SHA-256 if available
-    if release.sha256_url:
-        try:
-            req = urllib.request.Request(
-                release.sha256_url,
-                headers={"User-Agent": f"CachyVI/{APP_VERSION}"},
-            )
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                expected_hash = resp.read().decode().strip().split()[0].lower()
-
-            actual_hash = hashlib.sha256(dest_file.read_bytes()).hexdigest().lower()
-            if actual_hash != expected_hash:
-                dest_file.unlink()
-                return None
-        except (urllib.error.URLError, OSError):
-            pass  # No checksum verification — proceed anyway
-
-    # Make executable
-    dest_file.chmod(dest_file.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-
+    if digest.hexdigest() != expected:
+        dest_file.unlink(missing_ok=True)
+        raise UpdateError("The download was damaged, so it wasn't installed. Try again.")
+    dest_file.chmod(0o755)
     return dest_file
 
 
-def apply_appimage_update(new_appimage: Path, restart: bool = True) -> bool:
-    """Replace the running AppImage with the new one and optionally restart."""
-    current_appimage = os.environ.get("APPIMAGE")
-    if not current_appimage:
-        # Not running as AppImage — move to a standard location
-        install_dir = Path.home() / ".local" / "bin"
-        install_dir.mkdir(parents=True, exist_ok=True)
-        target = install_dir / APPIMAGE_ASSET_NAME
-        shutil.move(str(new_appimage), str(target))
-        target.chmod(target.stat().st_mode | stat.S_IEXEC)
+def install_target() -> Path:
+    """The AppImage to replace: the running one, or ~/.local/bin for source installs."""
+    running = os.environ.get("APPIMAGE")
+    return Path(running) if running else Path.home() / ".local" / "bin" / APPIMAGE_ASSET_NAME
 
-        if restart:
-            os.execv(str(target), [str(target)] + sys.argv[1:])
-        return True
 
-    current_path = Path(current_appimage)
-    backup_path = current_path.with_suffix(".bak")
+def git_checkout() -> Optional[Path]:
+    """The repo folder when CachyVI runs from a git clone."""
+    root = Path(__file__).resolve().parents[2]
+    return root if not getattr(sys, "frozen", False) and (root / ".git").exists() else None
 
+
+def update_checkout(root: Path) -> None:
+    """Fast-forward a git clone. Never touches local edits."""
     try:
-        # Backup current
-        if current_path.exists():
-            shutil.copy2(str(current_path), str(backup_path))
+        r = subprocess.run(["git", "-C", str(root), "pull", "--ff-only"],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise UpdateError(f"Git couldn't update CachyVI: {e}") from e
+    if r.returncode != 0:
+        raise UpdateError("Git couldn't update CachyVI:\n" + (r.stderr or r.stdout).strip()[-600:])
 
-        # Replace
-        shutil.move(str(new_appimage), str(current_path))
-        current_path.chmod(current_path.stat().st_mode | stat.S_IEXEC)
 
-        # Remove backup on success
-        if backup_path.exists():
-            backup_path.unlink()
+def apply_appimage_update(new_appimage: Path) -> Path:
+    """Swap in the new AppImage. A rename works even while the old one is running."""
+    target = install_target()
+    os.replace(new_appimage, target)
+    return target
 
-        if restart:
-            os.execv(str(current_path), [str(current_path)] + sys.argv[1:])
 
-        return True
-    except OSError:
-        # Restore backup
-        if backup_path.exists() and not current_path.exists():
-            shutil.move(str(backup_path), str(current_path))
-        return False
+def restart(target: Optional[Path] = None) -> None:
+    """Replace this process with the updated app."""
+    if target:
+        from ..core.engine import clean_environ
+        # Without this the new PyInstaller app would reuse the old one's unpacked files.
+        env = {**clean_environ(), "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+        os.execve(str(target), [str(target), *sys.argv[1:]], env)
+    os.execv(sys.executable, [sys.executable, *sys.argv])
 
 
 def get_changelog(release: ReleaseInfo) -> str:

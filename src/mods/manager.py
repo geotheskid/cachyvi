@@ -1,128 +1,166 @@
-"""Mod loader and manager — toggle, configure, and organize mods."""
+"""Mods: stored apart from the game, copied in for a session, removed after.
 
-import json
+Files a mod replaces are moved into `.cachyvi_backup` inside the game folder
+and a journal is written before anything changes, so an interrupted session
+can always be undone.
+"""
+
+from __future__ import annotations
+
 import shutil
-from pathlib import Path
-from dataclasses import dataclass, field, asdict
-from typing import Optional
+import zipfile
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime
+from pathlib import Path
 
-from ..utils.config import MODS_DIR
+from ..utils.config import MODS_DIR, read_json, slugify, write_json
+
+BACKUP = ".cachyvi_backup"
+META = "mod.json"
 
 
 @dataclass
 class ModInfo:
-    """Single mod metadata."""
     id: str
     name: str
-    version: str = "1.0.0"
-    author: str = "Unknown"
+    version: str = ""
+    author: str = ""
     description: str = ""
     enabled: bool = True
     path: str = ""
-    config_file: str = ""
     installed_at: str = ""
     load_order: int = 100
-    tags: list[str] = field(default_factory=list)
-    settings: dict = field(default_factory=dict)
+
+
+class ModError(Exception):
+    """A problem with a mod that should be shown to the user as is."""
 
 
 class ModManager:
-    """Manages mod installation, toggling, ordering, and per-mod settings."""
+    def __init__(self, root: Path = MODS_DIR):
+        self._root = root
+        self._manifest = root / "manifest.json"
+        known = {f.name for f in fields(ModInfo)}
+        self._mods = {k: ModInfo(**{a: b for a, b in v.items() if a in known})
+                      for k, v in read_json(self._manifest, {}).items()}
 
-    def __init__(self):
-        self._manifest_path = MODS_DIR / "manifest.json"
-        self._mods: dict[str, ModInfo] = {}
-        self._load()
+    def _save(self) -> None:
+        write_json(self._manifest, {k: asdict(v) for k, v in self._mods.items()})
 
-    def _load(self):
-        if self._manifest_path.exists():
-            with open(self._manifest_path, "r") as f:
-                data = json.load(f)
-            for mod_id, mod_data in data.items():
-                self._mods[mod_id] = ModInfo(**mod_data)
+    def list_mods(self) -> list[ModInfo]:
+        return sorted(self._mods.values(), key=lambda m: (m.load_order, m.name.lower()))
 
-    def _save(self):
-        MODS_DIR.mkdir(parents=True, exist_ok=True)
-        with open(self._manifest_path, "w") as f:
-            json.dump({k: asdict(v) for k, v in self._mods.items()}, f, indent=2)
+    def install(self, source: Path) -> ModInfo:
+        """Add a mod from a folder or a .zip."""
+        mod_id = slugify(source.name if source.is_dir() else source.stem)
+        staging = self._root / f".new-{mod_id}"
+        shutil.rmtree(staging, ignore_errors=True)
+        try:
+            if source.is_dir():
+                shutil.copytree(source, staging, ignore_dangling_symlinks=True)
+            elif zipfile.is_zipfile(source):
+                self._unzip(source, staging)
+            else:
+                raise ModError(f"{source.name} isn't a folder or a .zip. Extract it first, then add the folder.")
+            files = [p for p in staging.rglob("*") if p.is_file() and p.name != META]
+            if not files:
+                raise ModError(f"{source.name} is empty.")
+            meta = read_json(staging / META, {})
+            dest = self._root / mod_id
+            shutil.rmtree(dest, ignore_errors=True)
+            staging.rename(dest)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
-    def install_mod(self, source_path: Path, mod_id: Optional[str] = None) -> ModInfo:
-        """Install a mod from a directory or archive."""
-        if not source_path.exists():
-            raise FileNotFoundError(f"Mod source not found: {source_path}")
-
-        if mod_id is None:
-            mod_id = source_path.stem.lower().replace(" ", "_")
-
-        dest = MODS_DIR / mod_id
-        if dest.exists():
-            shutil.rmtree(dest)
-
-        if source_path.is_dir():
-            shutil.copytree(source_path, dest)
-        else:
-            dest.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source_path, dest / source_path.name)
-
-        info_file = dest / "mod.json"
-        if info_file.exists():
-            with open(info_file, "r") as f:
-                meta = json.load(f)
-        else:
-            meta = {}
-
-        mod = ModInfo(
-            id=mod_id,
-            name=meta.get("name", mod_id.replace("_", " ").title()),
-            version=meta.get("version", "1.0.0"),
-            author=meta.get("author", "Unknown"),
-            description=meta.get("description", ""),
-            enabled=True,
-            path=str(dest),
-            installed_at=datetime.now().isoformat(),
-            tags=meta.get("tags", []),
-        )
-
+        old = self._mods.get(mod_id)
+        order = old.load_order if old else max((m.load_order for m in self._mods.values()), default=0) + 1
+        mod = ModInfo(id=mod_id, name=str(meta.get("name") or source.stem), version=str(meta.get("version", "")),
+                      author=str(meta.get("author", "")), description=str(meta.get("description", "")),
+                      path=str(dest), installed_at=datetime.now().isoformat(timespec="seconds"), load_order=order)
         self._mods[mod_id] = mod
         self._save()
         return mod
 
-    def uninstall_mod(self, mod_id: str):
-        if mod_id in self._mods:
-            mod_path = Path(self._mods[mod_id].path)
-            if mod_path.exists():
-                shutil.rmtree(mod_path)
-            del self._mods[mod_id]
+    @staticmethod
+    def _unzip(archive: Path, dest: Path) -> None:
+        dest.mkdir(parents=True)
+        root = dest.resolve()
+        with zipfile.ZipFile(archive) as z:
+            for member in z.infolist():
+                if not (dest / member.filename).resolve().is_relative_to(root):
+                    raise ModError(f"{archive.name} tries to write outside its own folder, so it wasn't added.")
+            z.extractall(dest)
+
+    def remove(self, mod_id: str) -> None:
+        mod = self._mods.pop(mod_id, None)
+        if mod:
+            shutil.rmtree(self._root / mod_id, ignore_errors=True)
             self._save()
 
-    def toggle_mod(self, mod_id: str, enabled: Optional[bool] = None):
-        if mod_id in self._mods:
-            if enabled is None:
-                self._mods[mod_id].enabled = not self._mods[mod_id].enabled
-            else:
-                self._mods[mod_id].enabled = enabled
-            self._save()
+    def set_enabled(self, mod_id: str, enabled: bool) -> None:
+        self._mods[mod_id].enabled = enabled
+        self._save()
 
-    def set_load_order(self, mod_id: str, order: int):
-        if mod_id in self._mods:
-            self._mods[mod_id].load_order = order
-            self._save()
+    def move(self, mod_id: str, step: int) -> None:
+        order = self.list_mods()
+        i = next(n for n, m in enumerate(order) if m.id == mod_id)
+        j = min(max(i + step, 0), len(order) - 1)
+        order.insert(j, order.pop(i))
+        for n, m in enumerate(order, 1):
+            m.load_order = n
+        self._save()
 
-    def get_mod(self, mod_id: str) -> Optional[ModInfo]:
-        return self._mods.get(mod_id)
+    # -- applying mods -------------------------------------------------------
 
-    def list_mods(self, enabled_only: bool = False) -> list[ModInfo]:
-        mods = list(self._mods.values())
-        if enabled_only:
-            mods = [m for m in mods if m.enabled]
-        return sorted(mods, key=lambda m: m.load_order)
+    def deploy(self, game: Path) -> int:
+        """Copy enabled mods into the game folder. Later mods win. Returns the file count."""
+        plan: dict[str, Path] = {}
+        for mod in self.list_mods():
+            if not mod.enabled:
+                continue
+            base = Path(mod.path)
+            for f in base.rglob("*"):
+                if f.is_file() and not f.is_symlink() and f.name != META:
+                    plan[f.relative_to(base).as_posix()] = f
+        if not plan:
+            return 0
 
-    def update_mod_settings(self, mod_id: str, settings: dict):
-        if mod_id in self._mods:
-            self._mods[mod_id].settings.update(settings)
-            self._save()
+        backup = game / BACKUP
+        replaced = [r for r in plan if (game / r).exists()]
+        write_json(backup / "journal.json",
+                   {"added": [r for r in plan if r not in set(replaced)], "replaced": replaced})
+        for rel in replaced:
+            kept = backup / "files" / rel
+            kept.parent.mkdir(parents=True, exist_ok=True)
+            (game / rel).rename(kept)
+        for rel, src in plan.items():
+            target = game / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, target)
+        return len(plan)
 
-    def get_active_mod_paths(self) -> list[Path]:
-        """Get paths for all enabled mods in load order."""
-        return [Path(m.path) for m in self.list_mods(enabled_only=True)]
+    def restore(self, game: Path) -> None:
+        """Undo deploy(). Does nothing when there is nothing to undo."""
+        backup = game / BACKUP
+        journal_file = backup / "journal.json"
+        if not journal_file.exists():
+            return
+        journal = read_json(journal_file, {})
+        if "replaced" not in journal:
+            # Never delete the backup without knowing what it holds.
+            raise OSError(f"The mod backup in {backup} is damaged. Verify the game's files, then delete that folder.")
+        for rel in journal["added"]:
+            target = game / rel
+            target.unlink(missing_ok=True)
+            for parent in target.parents:
+                if parent == game:
+                    break
+                try:
+                    parent.rmdir()      # only succeeds on folders the mod left empty
+                except OSError:
+                    break
+        for rel in journal["replaced"]:
+            kept = backup / "files" / rel
+            if kept.exists():           # absent if the launch died before moving it
+                kept.replace(game / rel)
+        shutil.rmtree(backup)

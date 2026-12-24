@@ -1,211 +1,220 @@
-"""CachyVI configuration management — profiles, paths, settings persistence."""
+"""Paths and persistent settings."""
 
+from __future__ import annotations
+
+import copy
 import json
 import os
-import shutil
+import re
+import sys
+import tempfile
 from pathlib import Path
-from datetime import datetime
 from typing import Any
 
-APP_NAME = "CachyVI"
-APP_VERSION = "1.0.2"
-CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cachyvi"
-DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "cachyvi"
-CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "cachyvi"
+from .. import APP_NAME, APP_VERSION  # noqa: F401  (re-exported)
 
-TEXTURE_CACHE_DIR = CACHE_DIR / "textures"
+
+def _xdg(var: str, fallback: str) -> Path:
+    value = os.environ.get(var)
+    return Path(value) if value else Path.home() / fallback
+
+
+CONFIG_DIR = _xdg("XDG_CONFIG_HOME", ".config") / "cachyvi"
+DATA_DIR = _xdg("XDG_DATA_HOME", ".local/share") / "cachyvi"
+CACHE_DIR = _xdg("XDG_CACHE_HOME", ".cache") / "cachyvi"
+
 SHADER_CACHE_DIR = CACHE_DIR / "shaders"
-BENCHMARK_DIR = DATA_DIR / "benchmarks"
-SAVES_DIR = DATA_DIR / "saves"
+PREFIXES_DIR = DATA_DIR / "prefixes"
 SAVES_BACKUP_DIR = DATA_DIR / "saves_backup"
 MODS_DIR = DATA_DIR / "mods"
 LOGS_DIR = DATA_DIR / "logs"
+PERF_DIR = DATA_DIR / "performance"
 PROFILES_DIR = CONFIG_DIR / "profiles"
 
-DEFAULT_TEXTURE_CACHE_LIMIT_GB = 200
-DEFAULT_SHADER_CACHE_LIMIT_GB = 10
+# Sections a profile captures. The game itself is never part of a profile.
+PROFILE_SECTIONS = ("graphics", "nvidia", "system")
 
-SUPPORTED_NVIDIA_ARCHS = {
-    "pascal": {"min_cc": "6.0", "name": "GTX 10xx", "rt": False, "dlss": False},
-    "turing": {"min_cc": "7.5", "name": "RTX 20xx", "rt": True, "dlss": True},
-    "ampere": {"min_cc": "8.6", "name": "RTX 30xx", "rt": True, "dlss": True},
-    "ada": {"min_cc": "8.9", "name": "RTX 40xx", "rt": True, "dlss": True},
-    "blackwell": {"min_cc": "10.0", "name": "RTX 50xx", "rt": True, "dlss": True},
+DEFAULTS: dict[str, Any] = {
+    "game_path": "",
+    "game_executable": "",
+    "game_name": "",
+    "game_id": "",             # names the prefix and backups; survives a rename
+    "launch_args": "",
+    "saves_path": "",
+    "runner": "auto",
+    "active_profile": "",
+    "graphics": {
+        "overlay": False,
+        "fps_limit": 0,
+        "hdr": False,
+        "wayland": False,
+        "ray_tracing": True,
+    },
+    "nvidia": {
+        "dlss": True,
+        "dlss_latest": True,
+        "smooth_motion": False,
+        "dlss_indicator": False,
+        "shader_cache_gb": 12,
+    },
+    "system": {
+        "gamemode": True,
+        "record_performance": True,
+        "backup_saves": True,
+        "debug_log": False,
+    },
+    "mods": {"enabled": True},
 }
 
-VULKAN_REQUIRED_EXTENSIONS = [
-    "VK_KHR_swapchain",
-    "VK_KHR_dynamic_rendering",
-    "VK_KHR_synchronization2",
-    "VK_KHR_buffer_device_address",
-    "VK_EXT_descriptor_indexing",
-    "VK_KHR_ray_tracing_pipeline",
-    "VK_KHR_acceleration_structure",
-    "VK_KHR_ray_query",
-    "VK_NV_ray_tracing",
-    "VK_NV_mesh_shader",
-]
 
-DLSS_QUALITY_MODES = {
-    "ultra_performance": {"label": "Ultra Performance", "scale": 0.33},
-    "performance": {"label": "Performance", "scale": 0.50},
-    "balanced": {"label": "Balanced", "scale": 0.58},
-    "quality": {"label": "Quality", "scale": 0.67},
-    "ultra_quality": {"label": "Ultra Quality", "scale": 0.77},
-    "dlaa": {"label": "DLAA (Native)", "scale": 1.0},
-}
-
-
-def _ensure_dirs():
-    """Create all application directories."""
-    for d in [CONFIG_DIR, DATA_DIR, CACHE_DIR, TEXTURE_CACHE_DIR, SHADER_CACHE_DIR,
-              BENCHMARK_DIR, SAVES_DIR, SAVES_BACKUP_DIR, MODS_DIR, LOGS_DIR, PROFILES_DIR]:
+def ensure_dirs() -> None:
+    for d in (CONFIG_DIR, DATA_DIR, SHADER_CACHE_DIR, PREFIXES_DIR, SAVES_BACKUP_DIR,
+              MODS_DIR, LOGS_DIR, PERF_DIR, PROFILES_DIR):
         d.mkdir(parents=True, exist_ok=True)
 
 
-_ensure_dirs()
+def asset_path(*parts: str) -> Path:
+    """Path to a bundled asset, from source or from the PyInstaller bundle."""
+    base = getattr(sys, "_MEIPASS", None)
+    root = Path(base) if base else Path(__file__).resolve().parents[2]
+    return root.joinpath("assets", *parts)
+
+
+def slugify(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "game"
+
+
+def write_json(path: Path, data: Any) -> None:
+    """Write through a temp file so a crash can't leave half a file behind."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2, default=str)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def read_json(path: Path, fallback: Any) -> Any:
+    """Read JSON. A damaged file is set aside as .broken, not overwritten."""
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return fallback
+    except (OSError, ValueError):
+        try:
+            path.replace(path.with_suffix(path.suffix + ".broken"))
+        except OSError:
+            pass
+        return fallback
+    return data if isinstance(data, type(fallback)) else fallback
+
+
+def _merge(defaults: dict, current: dict) -> dict:
+    merged = copy.deepcopy(defaults)
+    for key, value in current.items():
+        if isinstance(merged.get(key), dict):
+            if isinstance(value, dict):
+                merged[key] = _merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
 
 
 class Config:
-    """Main configuration store — JSON-backed, profile-aware."""
+    """JSON-backed settings with dotted-key access."""
 
-    _defaults = {
-        "game_path": "",
-        "game_executable": "game_scarlett_master.exe",
-        "active_profile": "default",
-        "last_played": None,
-        "play_count": 0,
-        "total_play_time_seconds": 0,
-        "auto_detect_settings": True,
-        "launch_args": [],
-        "vulkan": {
-            "validation_layers": False,
-            "preferred_icd": "nvidia",
-            "vsync": True,
-            "triple_buffer": True,
-            "hdr": False,
-            "max_fps": 0,
-        },
-        "dlss": {
-            "enabled": True,
-            "quality_mode": "quality",
-            "ray_reconstruction": True,
-            "frame_generation": False,
-            "multi_frame_generation": False,
-            "sharpness": 0.5,
-        },
-        "ray_tracing": {
-            "enabled": True,
-            "shadows": True,
-            "reflections": True,
-            "global_illumination": True,
-            "quality": "high",
-        },
-        "performance": {
-            "shader_cache_enabled": True,
-            "shader_cache_limit_gb": DEFAULT_SHADER_CACHE_LIMIT_GB,
-            "texture_cache_enabled": True,
-            "texture_cache_limit_gb": DEFAULT_TEXTURE_CACHE_LIMIT_GB,
-            "precompile_shaders": True,
-            "async_compute": True,
-            "resizable_bar": True,
-        },
-        "display": {
-            "resolution": "native",
-            "fullscreen": True,
-            "borderless": False,
-            "ultrawide": False,
-            "wayland": True,
-            "compositor": "auto",
-        },
-        "audio": {
-            "backend": "pipewire",
-            "spatial": True,
-        },
-        "mods": {
-            "enabled": True,
-            "auto_update": False,
-        },
-        "ui": {
-            "theme": "cachyvi_dark",
-            "show_fps_overlay": True,
-            "minimize_to_tray": True,
-        },
-    }
+    def __init__(self, path: Path | None = None):
+        ensure_dirs()
+        self._path = path or CONFIG_DIR / "config.json"
+        self._data = _merge(DEFAULTS, read_json(self._path, {}))
+        # 1.0.x stored launch arguments as a list.
+        if isinstance(self._data["launch_args"], list):
+            self._data["launch_args"] = " ".join(map(str, self._data["launch_args"]))
 
-    def __init__(self):
-        self._path = CONFIG_DIR / "config.json"
-        self._data: dict[str, Any] = {}
-        self._load()
-
-    def _load(self):
-        if self._path.exists():
-            with open(self._path, "r") as f:
-                self._data = json.load(f)
-        self._data = self._merge_defaults(self._defaults, self._data)
-
-    def _merge_defaults(self, defaults: dict, current: dict) -> dict:
-        merged = dict(defaults)
-        for key, value in current.items():
-            if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
-                merged[key] = self._merge_defaults(merged[key], value)
-            else:
-                merged[key] = value
-        return merged
-
-    def save(self):
-        with open(self._path, "w") as f:
-            json.dump(self._data, f, indent=2, default=str)
+    def save(self) -> None:
+        write_json(self._path, self._data)
 
     def get(self, key: str, default: Any = None) -> Any:
-        keys = key.split(".")
-        node = self._data
-        for k in keys:
-            if isinstance(node, dict) and k in node:
-                node = node[k]
-            else:
+        node: Any = self._data
+        for part in key.split("."):
+            if not isinstance(node, dict) or part not in node:
                 return default
+            node = node[part]
         return node
 
-    def set(self, key: str, value: Any):
-        keys = key.split(".")
+    def set(self, key: str, value: Any) -> None:
+        *parents, last = key.split(".")
         node = self._data
-        for k in keys[:-1]:
-            if k not in node or not isinstance(node[k], dict):
-                node[k] = {}
-            node = node[k]
-        node[keys[-1]] = value
+        for part in parents:
+            if not isinstance(node.get(part), dict):
+                node[part] = {}
+            node = node[part]
+        node[last] = value
+        self.save()
+
+    # -- the selected game ---------------------------------------------------
+
+    @property
+    def executable(self) -> Path | None:
+        folder, exe = self.get("game_path"), self.get("game_executable")
+        return Path(folder) / exe if folder and exe else None
+
+    def set_executable(self, exe: Path, name: str = "") -> None:
+        game_id = slugify(guess_name(exe))
+        if game_id != self.game_id:         # these belong to the previous game
+            self._data["saves_path"] = self._data["launch_args"] = ""
+        self._data["game_id"] = game_id
+        self._data["game_path"] = str(exe.parent)
+        self._data["game_executable"] = exe.name
+        self._data["game_name"] = name or guess_name(exe)
         self.save()
 
     @property
-    def data(self) -> dict:
-        return self._data
+    def game_name(self) -> str:
+        exe = self.executable
+        return self.get("game_name") or (guess_name(exe) if exe else "")
 
-    def export_profile(self, name: str):
-        profile_path = PROFILES_DIR / f"{name}.json"
-        profile_data = {
-            "name": name,
-            "created": datetime.now().isoformat(),
-            "vulkan": self._data.get("vulkan", {}),
-            "dlss": self._data.get("dlss", {}),
-            "ray_tracing": self._data.get("ray_tracing", {}),
-            "performance": self._data.get("performance", {}),
-            "display": self._data.get("display", {}),
-        }
-        with open(profile_path, "w") as f:
-            json.dump(profile_data, f, indent=2)
+    @property
+    def game_id(self) -> str:
+        exe = self.executable
+        return self.get("game_id") or (slugify(guess_name(exe)) if exe else "")
 
-    def import_profile(self, name: str):
-        profile_path = PROFILES_DIR / f"{name}.json"
-        if not profile_path.exists():
-            raise FileNotFoundError(f"Profile '{name}' not found")
-        with open(profile_path, "r") as f:
-            profile_data = json.load(f)
-        for section in ["vulkan", "dlss", "ray_tracing", "performance", "display"]:
-            if section in profile_data:
-                self._data[section] = profile_data[section]
-        self._data["active_profile"] = name
-        self.save()
+    @property
+    def prefix(self) -> Path:
+        return PREFIXES_DIR / (self.game_id or "none")
+
+    # -- profiles ------------------------------------------------------------
 
     def list_profiles(self) -> list[str]:
-        return [p.stem for p in PROFILES_DIR.glob("*.json")]
+        return sorted(p.stem for p in PROFILES_DIR.glob("*.json")
+                      if any(s in read_json(p, {}) for s in ("graphics", "nvidia", "system")))
+
+    def save_profile(self, name: str) -> str:
+        slug = slugify(name)
+        write_json(PROFILES_DIR / f"{slug}.json", {s: self._data[s] for s in PROFILE_SECTIONS})
+        self.set("active_profile", slug)
+        return slug
+
+    def load_profile(self, name: str) -> None:
+        saved = read_json(PROFILES_DIR / f"{name}.json", {})
+        for section in PROFILE_SECTIONS:
+            if isinstance(saved.get(section), dict):
+                self._data[section] = _merge(DEFAULTS[section], saved[section])
+        self.set("active_profile", name)
+
+    def delete_profile(self, name: str) -> None:
+        (PROFILES_DIR / f"{name}.json").unlink(missing_ok=True)
+        if self.get("active_profile") == name:
+            self.set("active_profile", "")
+
+
+def guess_name(exe: Path) -> str:
+    """A readable title from the install folder, or the exe if that's generic."""
+    generic = {"bin", "binaries", "win64", "x64", "game", "games", "retail", "downloads", ""}
+    for part in (exe.parent.name, exe.parent.parent.name):
+        if part.lower() not in generic:
+            return re.sub(r"[._]+", " ", part).strip()
+    return exe.stem
