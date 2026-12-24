@@ -13,6 +13,7 @@ import re
 import signal
 import json
 import logging
+import time
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, field
@@ -728,12 +729,46 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
                 preexec_fn=os.setsid,
             )
 
+        # --- Health check: wait up to 4 seconds to see if the process survives ---
+        status(f"Process spawned (PID {process.pid}) — verifying it stays alive...")
+        for tick in range(8):
+            time.sleep(0.5)
+            ret = process.poll()
+            if ret is not None:
+                # Process already exited — Wine/Proton died immediately.
+                # Read what it wrote to the log for the error message.
+                log_tail = ""
+                try:
+                    log_tail = log_file.read_text()[-2000:]
+                except Exception:
+                    pass
+                status(f"Process died immediately with exit code {ret}")
+                return LaunchResult(
+                    success=False,
+                    error=(
+                        f"Wine/Proton exited immediately (code {ret}).\n\n"
+                        f"Runner: {runner.variant} ({runner.version})\n"
+                        f"Command: {' '.join(cmd)}\n"
+                        f"Prefix: {prefix_path}\n\n"
+                        f"--- Log tail ---\n{log_tail}\n\n"
+                        "Common fixes:\n"
+                        "• Install GE-Proton: download from\n"
+                        "  https://github.com/GloriousEggroll/proton-ge-custom/releases\n"
+                        "  extract to ~/.steam/root/compatibilitytools.d/\n"
+                        "• Make sure the game path is correct and contains\n"
+                        "  game_scarlett_master.exe\n"
+                        "• Check that your NVIDIA driver is up to date\n"
+                        "• Run 'vulkaninfo' to verify Vulkan works"
+                    ),
+                    log_file=str(log_file),
+                )
+
         start_time = datetime.now()
         config.set("last_played", start_time.isoformat())
         config.set("play_count", config.get("play_count", 0) + 1)
         config.save()
 
-        status(f"Game launched — PID {process.pid}")
+        status(f"Game launched and running — PID {process.pid}")
 
         if warnings:
             for w in warnings:
