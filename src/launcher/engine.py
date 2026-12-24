@@ -18,7 +18,7 @@ from ..hardware.nvidia import detect_gpu, NvidiaGPUInfo
 
 logger = logging.getLogger("cachyvi.launcher")
 
-GAME_EXECUTABLES = ["gta6.exe", "GTA6.exe", "GTAVI.exe", "PlayGTAVI.exe"]
+GAME_EXECUTABLES = ["game_scarlett_master.exe", "gta6.exe", "GTA6.exe", "GTAVI.exe", "PlayGTAVI.exe"]
 GAME_MARKER_FILES = ["update.rpf", "common.rpf", "x64a.rpf"]
 
 
