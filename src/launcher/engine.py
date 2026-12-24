@@ -14,6 +14,8 @@ import signal
 import json
 import logging
 import time
+import threading
+import select
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, field
@@ -45,7 +47,6 @@ WINE_DLL_OVERRIDES = (
     "mscoree,mshtml="
 )
 
-# Required system dependencies for the game to launch.
 REQUIRED_BINARIES = {
     "vulkaninfo": "vulkan-tools",
     "wine": "wine or proton-ge (see https://github.com/GloriousEggroll/proton-ge-custom)",
@@ -123,6 +124,16 @@ def find_game_path(hint: str = "") -> Optional[Path]:
         Path("/opt/games/GTA VI"),
     ]
 
+    # Also scan ~/Downloads for extracted game folders
+    downloads = home / "Downloads"
+    if downloads.exists():
+        try:
+            for child in downloads.iterdir():
+                if child.is_dir() and ("gta" in child.name.lower() or "grand theft" in child.name.lower()):
+                    search_paths.append(child)
+        except PermissionError:
+            pass
+
     # Search extra Steam library folders from libraryfolders.vdf
     for steam_root in [home / ".steam" / "steam", home / ".local" / "share" / "Steam"]:
         vdf = steam_root / "steamapps" / "libraryfolders.vdf"
@@ -187,9 +198,11 @@ def _find_runner() -> Optional[RunnerInfo]:
     Priority:
         1. GE-Proton (highest version) — has NVIDIA patches, media foundation,
            dxvk-nvapi, VKD3D-Proton, and extra game fixes baked in.
-        2. Proton Experimental — Valve's official builds.
-        3. Any Proton in Steam compatibility tools.
-        4. System wine / wine64 / wine-staging.
+        2. Proton-CachyOS — built for CachyOS, includes critical patches.
+        3. Proton TKG — community Proton with extra features.
+        4. Proton Experimental — Valve's official builds.
+        5. Any other Proton in Steam compatibility tools.
+        6. System wine / wine64 / wine-staging.
     """
     home = Path.home()
 
@@ -225,7 +238,6 @@ def _find_runner() -> Optional[RunnerInfo]:
                 for m in re.finditer(r'"path"\s+"([^"]+)"', text):
                     lib = Path(m.group(1)) / "steamapps" / "common"
                     if lib.exists():
-                        # Proton Experimental lives here
                         exp = lib / "Proton - Experimental"
                         if (exp / "proton").exists():
                             proton_roots.append(lib)
@@ -267,8 +279,6 @@ def _find_runner() -> Optional[RunnerInfo]:
         return RunnerInfo(path=str(exe), runner_type="proton", variant="ge-proton", version=name)
 
     if other_proton:
-        # Priority: CachyOS Proton > TKG > Experimental > anything else.
-        # CachyOS Proton is built for CachyOS and includes critical patches.
         cachyos = [c for c in other_proton if "cachyos" in c[0].lower()]
         tkg = [c for c in other_proton if "tkg" in c[0].lower()]
         exp = [c for c in other_proton if "experimental" in c[0].lower()]
@@ -292,7 +302,6 @@ def _find_runner() -> Optional[RunnerInfo]:
             )
             if result.returncode == 0:
                 wine_path = result.stdout.strip()
-                # Get version string.
                 ver = ""
                 try:
                     vr = subprocess.run(
@@ -316,11 +325,6 @@ def _find_runner() -> Optional[RunnerInfo]:
 def _setup_prefix(runner: RunnerInfo, prefix_path: Path) -> list[str]:
     """Initialize Wine/Proton prefix and copy required graphics DLLs.
 
-    For Proton: copies dxgi.dll (DXVK), d3d12.dll (VKD3D-Proton), and
-    nvapi64.dll (dxvk-nvapi) from the Proton build tree into the prefix
-    system32 directory. This is what the reference projects (Protonida,
-    VIctory) do to ensure the swap chain and DLSS pipelines initialize.
-
     Returns a list of warning strings (empty on success).
     """
     warnings: list[str] = []
@@ -329,17 +333,14 @@ def _setup_prefix(runner: RunnerInfo, prefix_path: Path) -> list[str]:
     if runner.runner_type != "proton":
         return warnings
 
-    proton_dir = Path(runner.path).parent  # e.g. ~/.steam/…/GE-Proton9-20/
+    proton_dir = Path(runner.path).parent
     sys32_src = None
 
-    # Proton keeps its DLLs in dist/lib64/wine/x86_64-windows/ or
-    # files/lib64/wine/x86_64-windows/
     for subdir in ["dist", "files"]:
         candidate = proton_dir / subdir / "lib64" / "wine" / "x86_64-windows"
         if candidate.exists():
             sys32_src = candidate
             break
-        # Older Proton layout
         candidate2 = proton_dir / subdir / "lib" / "wine" / "x86_64-windows"
         if candidate2.exists():
             sys32_src = candidate2
@@ -349,7 +350,6 @@ def _setup_prefix(runner: RunnerInfo, prefix_path: Path) -> list[str]:
         warnings.append("Could not locate Proton DLL directory — DLL overrides may not work correctly")
         return warnings
 
-    # Target: prefix/pfx/drive_c/windows/system32
     pfx_sys32 = prefix_path / "pfx" / "drive_c" / "windows" / "system32"
     pfx_sys32.mkdir(parents=True, exist_ok=True)
 
@@ -359,13 +359,13 @@ def _setup_prefix(runner: RunnerInfo, prefix_path: Path) -> list[str]:
     # Let protonfixes create and manage upscaler_files on its own.
 
     critical_dlls = [
-        "dxgi.dll",           # DXVK swap chain
-        "d3d12.dll",          # VKD3D-Proton D3D12 translation
-        "d3d12core.dll",      # VKD3D-Proton core
-        "d3d11.dll",          # DXVK D3D11
-        "d3dcompiler_47.dll", # Shader compiler
-        "nvapi64.dll",        # dxvk-nvapi for DLSS/Streamline
-        "nvapi.dll",          # 32-bit nvapi
+        "dxgi.dll",
+        "d3d12.dll",
+        "d3d12core.dll",
+        "d3d11.dll",
+        "d3dcompiler_47.dll",
+        "nvapi64.dll",
+        "nvapi.dll",
     ]
 
     for dll in critical_dlls:
@@ -376,7 +376,6 @@ def _setup_prefix(runner: RunnerInfo, prefix_path: Path) -> list[str]:
                 shutil.copy2(src, dst)
             except OSError as e:
                 warnings.append(f"Failed to copy {dll}: {e}")
-        # Not all DLLs are present in every Proton build; that's fine.
 
     return warnings
 
@@ -386,22 +385,10 @@ def _setup_prefix(runner: RunnerInfo, prefix_path: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def _build_nvidia_env(config: Config, gpu: NvidiaGPUInfo, runner: RunnerInfo) -> dict[str, str]:
-    """Build a comprehensive environment for GTA VI on NVIDIA.
-
-    Combines patterns from Protonida, VIctory t1r, linux-native, and VODKA:
-    - WINEDLLOVERRIDES for D3D12/DXVK/dxvk-nvapi
-    - 4 GiB NVIDIA shader disk cache
-    - VKD3D-Proton configuration
-    - DXVK async pipeline compilation
-    - DLSS / NVAPI / NGX enablement
-    - Threaded optimizations, ReBAR, HDR
-    - MangoHUD overlay integration
-    """
+    """Build a comprehensive environment for GTA VI on NVIDIA."""
     env = dict(os.environ)
 
     # ---- Core Wine DLL Overrides ----
-    # This is the single most critical line. Without it, Wine loads its own
-    # D3D stubs instead of VKD3D-Proton/DXVK and nothing renders.
     env["WINEDLLOVERRIDES"] = WINE_DLL_OVERRIDES
 
     # ---- Vulkan ICD ----
@@ -409,7 +396,6 @@ def _build_nvidia_env(config: Config, gpu: NvidiaGPUInfo, runner: RunnerInfo) ->
     env["VK_LAYER_PATH"] = "/usr/share/vulkan/explicit_layer.d"
 
     # ---- NVIDIA Shader Disk Cache ----
-    # 4 GiB matches Protonida's recommendation for GTA VI shader volume.
     env["__GL_SHADER_DISK_CACHE"] = "1"
     env["__GL_SHADER_DISK_CACHE_PATH"] = str(SHADER_CACHE_DIR)
     env["__GL_SHADER_DISK_CACHE_SIZE"] = str(
@@ -420,7 +406,6 @@ def _build_nvidia_env(config: Config, gpu: NvidiaGPUInfo, runner: RunnerInfo) ->
     # ---- NVIDIA Threaded Optimizations ----
     env["__GL_THREADED_OPTIMIZATIONS"] = "1"
     env["__GL_YIELD"] = "NOTHING"
-    # Allow 1 pre-rendered frame (reduces input lag vs default 3).
     env["__GL_MaxFramesAllowed"] = "1"
 
     # ---- VKD3D-Proton (D3D12 → Vulkan) ----
@@ -428,8 +413,6 @@ def _build_nvidia_env(config: Config, gpu: NvidiaGPUInfo, runner: RunnerInfo) ->
     if gpu.resizable_bar and config.get("performance.resizable_bar", True):
         vkd3d_flags.append("force_host_cached")
     env["VKD3D_CONFIG"] = ",".join(vkd3d_flags)
-
-    # VKD3D shader cache sits alongside DXVK's
     env["VKD3D_SHADER_CACHE_PATH"] = str(SHADER_CACHE_DIR)
 
     # ---- DXVK ----
@@ -445,7 +428,6 @@ def _build_nvidia_env(config: Config, gpu: NvidiaGPUInfo, runner: RunnerInfo) ->
     env["PROTON_ENABLE_NGX_UPDATER"] = "1"
 
     if gpu.dlss_supported and config.get("dlss.enabled", True):
-        # Frame Generation requires DLSS 3+ (Ada / Blackwell)
         cc = float(gpu.compute_capability) if gpu.compute_capability != "Unknown" else 0
         if config.get("dlss.frame_generation", False) and cc >= 8.9:
             env["PROTON_ENABLE_NVAPI"] = "1"
@@ -465,22 +447,31 @@ def _build_nvidia_env(config: Config, gpu: NvidiaGPUInfo, runner: RunnerInfo) ->
         env["MANGOHUD_CONFIG"] = f"fps_limit={max_fps}"
 
     # ---- Wine / Proton flags ----
-    env["WINE_FULLSCREEN_FSR"] = "0"  # We use DLSS, not FSR
+    env["WINE_FULLSCREEN_FSR"] = "0"
     env["STAGING_SHARED_MEMORY"] = "1"
     env["WINE_LARGE_ADDRESS_AWARE"] = "1"
 
-    # ---- Proton-specific: media foundation for in-game video ----
+    # ---- Proton-specific ----
     if runner.runner_type == "proton":
-        env["PROTON_USE_WINED3D"] = "0"      # Force Vulkan path
-        env["PROTON_NO_D3D11"] = "0"          # Allow D3D11 for cutscenes
-        env["PROTON_NO_D3D12"] = "0"          # Allow D3D12 (the main renderer)
+        env["PROTON_USE_WINED3D"] = "0"
+        env["PROTON_NO_D3D11"] = "0"
+        env["PROTON_NO_D3D12"] = "0"
         env["PROTON_FORCE_LARGE_ADDRESS_AWARE"] = "1"
         env["PROTON_NO_ESYNC"] = "0"
         env["PROTON_NO_FSYNC"] = "0"
 
-    # ---- Ray Tracing (NVIDIA BVH builder) ----
+    # ---- Ray Tracing ----
     if gpu.rt_supported and config.get("ray_tracing.enabled", True):
-        env["VKD3D_CONFIG"] = env.get("VKD3D_CONFIG", "") + ",dxr11"
+        # Ensure dxr11 is in VKD3D_CONFIG (may already be there)
+        current = env.get("VKD3D_CONFIG", "")
+        if "dxr11" not in current:
+            env["VKD3D_CONFIG"] = current + ",dxr11" if current else "dxr11"
+
+    # ---- Wine debug output — ALWAYS capture for diagnostics ----
+    # This is critical: without WINEDEBUG, Wine prints nothing on failure.
+    # PROTON_LOG=1 tells Proton to write its own log alongside ours.
+    env["PROTON_LOG"] = "1"
+    env["WINEDEBUG"] = "+timestamp,warn+all"
 
     # ---- CachyVI metadata ----
     env["CACHYVI_GPU"] = gpu.name
@@ -497,13 +488,9 @@ def _build_nvidia_env(config: Config, gpu: NvidiaGPUInfo, runner: RunnerInfo) ->
 # ---------------------------------------------------------------------------
 
 def check_dependencies() -> list[str]:
-    """Check that required system dependencies are present.
-
-    Returns a list of human-readable error strings. Empty = all good.
-    """
+    """Check that required system dependencies are present."""
     errors: list[str] = []
 
-    # nvidia-smi (NVIDIA driver)
     try:
         subprocess.run(["nvidia-smi"], capture_output=True, timeout=5)
     except FileNotFoundError:
@@ -514,7 +501,6 @@ def check_dependencies() -> list[str]:
     except subprocess.TimeoutExpired:
         errors.append("nvidia-smi timed out — GPU driver may be in a bad state.")
 
-    # vulkaninfo
     try:
         subprocess.run(["vulkaninfo", "--summary"], capture_output=True, timeout=10)
     except FileNotFoundError:
@@ -525,7 +511,6 @@ def check_dependencies() -> list[str]:
     except subprocess.TimeoutExpired:
         pass
 
-    # Wine or Proton
     runner = _find_runner()
     if runner is None:
         errors.append(
@@ -535,18 +520,37 @@ def check_dependencies() -> list[str]:
             "Extract it to ~/.steam/root/compatibilitytools.d/ and restart Steam."
         )
 
-    # lib32 Vulkan (needed by some game components)
     for lib_path in [
         Path("/usr/lib32/libvulkan.so.1"),
         Path("/usr/lib/i386-linux-gnu/libvulkan.so.1"),
     ]:
         if lib_path.exists():
             break
-    else:
-        # Not fatal, just a warning
-        pass
 
     return errors
+
+
+# ---------------------------------------------------------------------------
+# Stderr reader thread — captures Wine/Proton output in real time
+# ---------------------------------------------------------------------------
+
+def _stderr_reader(pipe, log_file_handle, collected_lines: list):
+    """Background thread that reads stderr line by line and writes to both
+    the log file and an in-memory buffer for the error dialog."""
+    try:
+        for raw_line in iter(pipe.readline, b''):
+            try:
+                line = raw_line.decode("utf-8", errors="replace")
+            except Exception:
+                line = repr(raw_line)
+            collected_lines.append(line)
+            try:
+                log_file_handle.write(line)
+                log_file_handle.flush()
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +567,7 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
         4. Set up Wine prefix with critical DLLs.
         5. Build the full environment variable set.
         6. Launch the game via Proton or Wine.
+        7. Health-check with full stderr capture.
     """
     warnings: list[str] = []
 
@@ -597,7 +602,6 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
 
     # --- Step 2: Find game executable ---
     game_exe = None
-    # First check if user configured a specific executable
     configured_exe = config.get("game_executable", "")
     if configured_exe and (game_path / configured_exe).exists():
         game_exe = game_path / configured_exe
@@ -682,10 +686,8 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
     env = _build_nvidia_env(config, gpu, runner)
 
     # Set prefix paths in environment.
-    # Proton REQUIRES these env vars or it exits immediately.
     if runner.runner_type == "proton":
         env["STEAM_COMPAT_DATA_PATH"] = str(prefix_path)
-        # Find actual Steam install path.
         steam_paths = [
             Path.home() / ".steam" / "steam",
             Path.home() / ".steam" / "root",
@@ -694,11 +696,8 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
         ]
         steam_root = next((p for p in steam_paths if p.exists()), steam_paths[0])
         env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(steam_root)
-        # SteamGameId is required by Proton — without it, Proton exits silently.
-        # Use a known non-Steam game ID.
         env["SteamGameId"] = "0"
         env["SteamAppId"] = "0"
-        # Ensure the prefix pfx/ subdirectory exists (Proton expects it).
         pfx_dir = prefix_path / "pfx"
         pfx_dir.mkdir(parents=True, exist_ok=True)
     else:
@@ -706,9 +705,6 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
 
     # --- Step 7: Build launch command ---
     if runner.runner_type == "proton":
-        # Proton expects: proton waitforexitandrun <full-path-to-exe>
-        # "waitforexitandrun" keeps Proton alive until the game exits.
-        # "run" exits immediately after spawning — causes false success.
         cmd = [runner.path, "waitforexitandrun", str(game_exe)]
     else:
         cmd = [runner.path, str(game_exe)]
@@ -717,17 +713,15 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
     if isinstance(extra_args, list) and extra_args:
         cmd.extend(extra_args)
 
-    # --- Step 8: Launch ---
+    # --- Step 8: Launch with FULL stderr capture ---
     log_file = LOGS_DIR / f"cachyvi_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Log the full environment and command for debugging.
     logger.info("Launch command: %s", " ".join(cmd))
     logger.info("Working directory: %s", game_path)
     logger.info("Runner: %s (%s)", runner.variant, runner.version)
     logger.info("Prefix: %s", prefix_path)
 
-    # Write a launch summary to the log file header.
     env_summary = {
         "WINEDLLOVERRIDES": env.get("WINEDLLOVERRIDES", ""),
         "VK_ICD_FILENAMES": env.get("VK_ICD_FILENAMES", ""),
@@ -736,79 +730,130 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
         "DXVK_ASYNC": env.get("DXVK_ASYNC", ""),
         "PROTON_ENABLE_NVAPI": env.get("PROTON_ENABLE_NVAPI", ""),
         "STEAM_COMPAT_DATA_PATH": env.get("STEAM_COMPAT_DATA_PATH", ""),
+        "PROTON_LOG": env.get("PROTON_LOG", ""),
+        "WINEDEBUG": env.get("WINEDEBUG", ""),
     }
 
     status("Launching GTA VI...")
     try:
-        with open(log_file, "w") as lf:
-            lf.write(f"=== CachyVI Launch Log ===\n")
-            lf.write(f"Time: {datetime.now().isoformat()}\n")
-            lf.write(f"GPU: {gpu.name} ({gpu.architecture})\n")
-            lf.write(f"Driver: {gpu.driver_version}\n")
-            lf.write(f"Runner: {runner.variant} ({runner.version})\n")
-            lf.write(f"Command: {' '.join(cmd)}\n")
-            lf.write(f"Prefix: {prefix_path}\n")
-            lf.write(f"Key env vars:\n")
-            for k, v in env_summary.items():
-                lf.write(f"  {k}={v}\n")
-            lf.write(f"{'=' * 40}\n\n")
-            lf.flush()
+        lf = open(log_file, "w")
+        lf.write(f"=== CachyVI Launch Log ===\n")
+        lf.write(f"Time: {datetime.now().isoformat()}\n")
+        lf.write(f"GPU: {gpu.name} ({gpu.architecture})\n")
+        lf.write(f"Driver: {gpu.driver_version}\n")
+        lf.write(f"Runner: {runner.variant} ({runner.version})\n")
+        lf.write(f"Command: {' '.join(cmd)}\n")
+        lf.write(f"Prefix: {prefix_path}\n")
+        lf.write(f"Key env vars:\n")
+        for k, v in env_summary.items():
+            lf.write(f"  {k}={v}\n")
+        lf.write(f"{'=' * 40}\n\n")
+        lf.flush()
 
-            process = subprocess.Popen(
-                cmd,
-                cwd=str(game_path),
-                env=env,
-                stdout=lf,
-                stderr=subprocess.STDOUT,
-                preexec_fn=os.setsid,
-            )
+        # Launch with SEPARATE stderr pipe so we can capture Wine's output
+        # independently of stdout. Previous versions used stderr=STDOUT which
+        # meant Wine's error output was interleaved with protonfixes and we
+        # couldn't see what Wine actually complained about on exit code 53.
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(game_path),
+            env=env,
+            stdout=lf,
+            stderr=subprocess.PIPE,
+            preexec_fn=os.setsid,
+        )
 
-        # --- Health check: wait to see if the process survives ---
-        # On FIRST prefix creation, Proton-CachyOS runs protonfixes which
-        # downloads upscaler DLLs, sets up FSR4, upgrades the prefix, etc.
-        # This can take 30-60+ seconds. After the prefix exists, 8 seconds
-        # is plenty.
+        # Start a background thread to read stderr in real time.
+        # This prevents the pipe buffer from filling up and blocking Wine.
+        stderr_lines: list[str] = []
+        stderr_thread = threading.Thread(
+            target=_stderr_reader,
+            args=(process.stderr, lf, stderr_lines),
+            daemon=True,
+        )
+        stderr_thread.start()
+
+        # --- Health check ---
         pfx_user_reg = prefix_path / "pfx" / "user.reg"
         is_first_run = not pfx_user_reg.exists()
         if is_first_run:
-            health_ticks = 240  # 120 seconds for first-time prefix bootstrap (protonfixes runs multiple passes)
-            status(f"Process spawned (PID {process.pid}) — first run, bootstrapping prefix (this takes 1-2 minutes)...")
+            health_timeout = 180  # 3 minutes for first-time prefix bootstrap
+            status(f"Process spawned (PID {process.pid}) — first run, bootstrapping prefix (this takes 1-3 minutes)...")
         else:
-            health_ticks = 16  # 8 seconds for subsequent launches
+            health_timeout = 30  # 30 seconds for subsequent launches
             status(f"Process spawned (PID {process.pid}) — verifying it stays alive...")
 
+        # Poll every 0.5s for up to health_timeout seconds.
+        health_ticks = int(health_timeout / 0.5)
         for tick in range(health_ticks):
             time.sleep(0.5)
             ret = process.poll()
             if ret is not None:
-                # Process already exited — Wine/Proton died immediately.
-                # Read what it wrote to the log for the error message.
-                log_tail = ""
+                # Process died. Wait for stderr thread to finish collecting.
+                stderr_thread.join(timeout=3)
+
+                # Build the full error report with Wine's actual stderr.
+                wine_stderr = "".join(stderr_lines[-200:])  # Last 200 lines
+
+                # Also read our log file for the protonfixes output.
+                log_content = ""
                 try:
-                    log_tail = log_file.read_text()[-2000:]
+                    lf.close()
                 except Exception:
                     pass
-                status(f"Process died immediately with exit code {ret}")
+                try:
+                    log_content = log_file.read_text()[-3000:]
+                except Exception:
+                    pass
+
+                status(f"Process died with exit code {ret} after {(tick + 1) * 0.5:.1f}s")
+
+                # Build a diagnostic error message.
+                diag_lines = []
+                diag_lines.append(f"Wine/Proton exited immediately (code {ret}).\n")
+                diag_lines.append(f"Runner: {runner.variant} ({runner.version})")
+                diag_lines.append(f"Command: {' '.join(cmd)}")
+                diag_lines.append(f"Prefix: {prefix_path}\n")
+
+                if wine_stderr.strip():
+                    diag_lines.append("--- Wine/Proton stderr (last 200 lines) ---")
+                    diag_lines.append(wine_stderr)
+                    diag_lines.append("--- end stderr ---\n")
+                else:
+                    diag_lines.append("(No Wine/Proton stderr output captured)\n")
+
+                diag_lines.append("--- CachyVI log tail ---")
+                diag_lines.append(log_content)
+                diag_lines.append("--- end log ---\n")
+
+                # Also check for Proton's own log file.
+                proton_log = prefix_path / "steam-0.log"
+                proton_log_content = ""
+                if proton_log.exists():
+                    try:
+                        proton_log_content = proton_log.read_text()[-2000:]
+                        diag_lines.append("--- Proton log (steam-0.log) tail ---")
+                        diag_lines.append(proton_log_content)
+                        diag_lines.append("--- end proton log ---\n")
+                    except Exception:
+                        pass
+
+                diag_lines.append("Common fixes:")
+                diag_lines.append("• Install GE-Proton: download from")
+                diag_lines.append("  https://github.com/GloriousEggroll/proton-ge-custom/releases")
+                diag_lines.append("  extract to ~/.steam/root/compatibilitytools.d/")
+                diag_lines.append("• Make sure the game path is correct and contains")
+                diag_lines.append("  game_scarlett_master.exe")
+                diag_lines.append("• Check that your NVIDIA driver is up to date")
+                diag_lines.append("• Run 'vulkaninfo' to verify Vulkan works")
+
                 return LaunchResult(
                     success=False,
-                    error=(
-                        f"Wine/Proton exited immediately (code {ret}).\n\n"
-                        f"Runner: {runner.variant} ({runner.version})\n"
-                        f"Command: {' '.join(cmd)}\n"
-                        f"Prefix: {prefix_path}\n\n"
-                        f"--- Log tail ---\n{log_tail}\n\n"
-                        "Common fixes:\n"
-                        "• Install GE-Proton: download from\n"
-                        "  https://github.com/GloriousEggroll/proton-ge-custom/releases\n"
-                        "  extract to ~/.steam/root/compatibilitytools.d/\n"
-                        "• Make sure the game path is correct and contains\n"
-                        "  game_scarlett_master.exe\n"
-                        "• Check that your NVIDIA driver is up to date\n"
-                        "• Run 'vulkaninfo' to verify Vulkan works"
-                    ),
+                    error="\n".join(diag_lines),
                     log_file=str(log_file),
                 )
 
+        # If we get here, the process survived the health check.
         start_time = datetime.now()
         config.set("last_played", start_time.isoformat())
         config.set("play_count", config.get("play_count", 0) + 1)
@@ -819,6 +864,11 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
         if warnings:
             for w in warnings:
                 status(f"Warning: {w}")
+
+        try:
+            lf.close()
+        except Exception:
+            pass
 
         return LaunchResult(
             success=True,
@@ -837,6 +887,10 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
         )
 
     except PermissionError:
+        try:
+            lf.close()
+        except Exception:
+            pass
         return LaunchResult(
             success=False,
             error=(
@@ -846,6 +900,10 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
             log_file=str(log_file),
         )
     except OSError as e:
+        try:
+            lf.close()
+        except Exception:
+            pass
         return LaunchResult(
             success=False,
             error=(
