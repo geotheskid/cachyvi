@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any
 
 APP_NAME = "CachyVI"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.2"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "cachyvi"
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "cachyvi"
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "cachyvi"
