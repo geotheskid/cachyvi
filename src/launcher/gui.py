@@ -587,23 +587,57 @@ class PlayTab(QWidget):
         if path:
             self._config.set("game_path", path)
 
+        # Pre-flight: game path must be set
+        game_path = self._config.get("game_path", "")
+        if not game_path:
+            QMessageBox.warning(
+                self,
+                "Game Path Not Set",
+                "Set the path to your GTA VI installation folder first.\n\n"
+                "Click 'Browse' or 'Auto-Detect' above, or paste the path "
+                "to the folder containing game_scarlett_master.exe.",
+            )
+            return
+
         self._log_output.clear()
         self._play_btn.setEnabled(False)
         self._play_btn.setText("LAUNCHING...")
+        QApplication.processEvents()  # Force UI repaint so user sees the state change
 
         def on_status(msg):
             self._log_output.append(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+            QApplication.processEvents()
 
-        result = launch_game(self._config, on_status=on_status)
+        try:
+            result = launch_game(self._config, on_status=on_status)
+        except Exception as exc:
+            # Catch ANY crash inside the engine so the user always gets feedback
+            result = LaunchResult(
+                success=False,
+                error=f"Unexpected engine crash: {exc}",
+            )
+            on_status(f"CRASH: {exc}")
 
         if result.success:
             self._status_label.setText(f"Game running (PID {result.pid})")
             self._status_label.setStyleSheet(f"color: {ACCENT_GREEN}; font-size: 12px;")
-            self._plays_card.set_value(str(self._config.get("play_count", 0)))
+            count = self._config.get("play_count", 0) + 1
+            self._config.set("play_count", count)
+            self._plays_card.set_value(str(count))
+            on_status(f"Game launched — PID {result.pid}")
+            if result.warnings:
+                for w in result.warnings:
+                    on_status(f"WARNING: {w}")
         else:
-            self._status_label.setText(f"Launch failed: {result.error}")
+            self._status_label.setText(f"Launch failed")
             self._status_label.setStyleSheet(f"color: {ACCENT_RED}; font-size: 12px;")
             on_status(f"ERROR: {result.error}")
+            # Show a real error dialog so the user can't miss it
+            QMessageBox.critical(
+                self,
+                "Launch Failed",
+                f"{result.error}\n\nCheck the log below for details.",
+            )
 
         self._play_btn.setEnabled(True)
         self._play_btn.setText("▶  PLAY")
