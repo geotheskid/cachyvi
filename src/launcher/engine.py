@@ -267,9 +267,19 @@ def _find_runner() -> Optional[RunnerInfo]:
         return RunnerInfo(path=str(exe), runner_type="proton", variant="ge-proton", version=name)
 
     if other_proton:
-        # Prefer "Experimental" over numbered versions.
+        # Priority: CachyOS Proton > TKG > Experimental > anything else.
+        # CachyOS Proton is built for CachyOS and includes critical patches.
+        cachyos = [c for c in other_proton if "cachyos" in c[0].lower()]
+        tkg = [c for c in other_proton if "tkg" in c[0].lower()]
         exp = [c for c in other_proton if "experimental" in c[0].lower()]
-        pick = exp[0] if exp else other_proton[0]
+        if cachyos:
+            pick = cachyos[0]
+        elif tkg:
+            pick = tkg[0]
+        elif exp:
+            pick = exp[0]
+        else:
+            pick = other_proton[0]
         name, exe = pick
         return RunnerInfo(path=str(exe), runner_type="proton", variant="proton", version=name)
 
@@ -666,16 +676,35 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
     status("Building NVIDIA-optimized environment...")
     env = _build_nvidia_env(config, gpu, runner)
 
-    # Set prefix paths in environment
+    # Set prefix paths in environment.
+    # Proton REQUIRES these env vars or it exits immediately.
     if runner.runner_type == "proton":
         env["STEAM_COMPAT_DATA_PATH"] = str(prefix_path)
-        env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(Path.home() / ".steam" / "steam")
+        # Find actual Steam install path.
+        steam_paths = [
+            Path.home() / ".steam" / "steam",
+            Path.home() / ".steam" / "root",
+            Path.home() / ".local" / "share" / "Steam",
+            Path.home() / ".var" / "app" / "com.valvesoftware.Steam" / "data" / "Steam",
+        ]
+        steam_root = next((p for p in steam_paths if p.exists()), steam_paths[0])
+        env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = str(steam_root)
+        # SteamGameId is required by Proton — without it, Proton exits silently.
+        # Use a known non-Steam game ID.
+        env["SteamGameId"] = "0"
+        env["SteamAppId"] = "0"
+        # Ensure the prefix pfx/ subdirectory exists (Proton expects it).
+        pfx_dir = prefix_path / "pfx"
+        pfx_dir.mkdir(parents=True, exist_ok=True)
     else:
         env["WINEPREFIX"] = str(prefix_path)
 
     # --- Step 7: Build launch command ---
     if runner.runner_type == "proton":
-        cmd = [runner.path, "run", str(game_exe)]
+        # Proton expects: proton waitforexitandrun <full-path-to-exe>
+        # "waitforexitandrun" keeps Proton alive until the game exits.
+        # "run" exits immediately after spawning — causes false success.
+        cmd = [runner.path, "waitforexitandrun", str(game_exe)]
     else:
         cmd = [runner.path, str(game_exe)]
 

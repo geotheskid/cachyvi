@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=CachyVI
+Comment=NVIDIA Linux Launcher for GTA VI
+Exec=bash -c 'cd ~/cachyvi && python cachyvi.py'
+Icon=cachyvi
+Terminal=false
+Type=Application
+Categories=Game;
+Keywords=GTA;VI;NVIDIA;Linux;Launcher;
+StartupWMClass=CachyVI
