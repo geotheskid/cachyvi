@@ -71,7 +71,7 @@ class Config:
 
     _defaults = {
         "game_path": "",
-        "game_executable": "gta6.exe",
+        "game_executable": "game_scarlett_master.exe",
         "active_profile": "default",
         "last_played": None,
         "play_count": 0,
