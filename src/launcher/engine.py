@@ -353,6 +353,11 @@ def _setup_prefix(runner: RunnerInfo, prefix_path: Path) -> list[str]:
     pfx_sys32 = prefix_path / "pfx" / "drive_c" / "windows" / "system32"
     pfx_sys32.mkdir(parents=True, exist_ok=True)
 
+    # Proton-CachyOS protonfixes looks for upscaler_files/ during prefix init.
+    # Create it preemptively so the FSR4 validation stage doesn't error out.
+    upscaler_dir = prefix_path / "upscaler_files"
+    upscaler_dir.mkdir(parents=True, exist_ok=True)
+
     critical_dlls = [
         "dxgi.dll",           # DXVK swap chain
         "d3d12.dll",          # VKD3D-Proton D3D12 translation
@@ -758,9 +763,21 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
                 preexec_fn=os.setsid,
             )
 
-        # --- Health check: wait up to 4 seconds to see if the process survives ---
-        status(f"Process spawned (PID {process.pid}) — verifying it stays alive...")
-        for tick in range(8):
+        # --- Health check: wait to see if the process survives ---
+        # On FIRST prefix creation, Proton-CachyOS runs protonfixes which
+        # downloads upscaler DLLs, sets up FSR4, upgrades the prefix, etc.
+        # This can take 30-60+ seconds. After the prefix exists, 8 seconds
+        # is plenty.
+        pfx_user_reg = prefix_path / "pfx" / "user.reg"
+        is_first_run = not pfx_user_reg.exists()
+        if is_first_run:
+            health_ticks = 120  # 60 seconds for first-time prefix bootstrap
+            status(f"Process spawned (PID {process.pid}) — first run, bootstrapping prefix (this takes a minute)...")
+        else:
+            health_ticks = 16  # 8 seconds for subsequent launches
+            status(f"Process spawned (PID {process.pid}) — verifying it stays alive...")
+
+        for tick in range(health_ticks):
             time.sleep(0.5)
             ret = process.poll()
             if ret is not None:
