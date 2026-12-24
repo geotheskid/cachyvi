@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.spec
+.venv/
+venv/
+*.AppImage
+*.sha256
+.mypy_cache/
+.pytest_cache/

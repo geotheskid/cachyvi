@@ -31,6 +31,7 @@ from ..launcher.engine import launch_game, find_game_path, validate_game_path, L
 from ..benchmark.runner import BenchmarkHistory, BenchmarkResult, run_synthetic_benchmark
 from ..mods.manager import ModManager
 from ..saves.manager import SaveManager
+from ..updater.checker import check_for_update, download_update, apply_appimage_update, get_changelog, ReleaseInfo
 
 DARK_BG = "#0a0a0f"
 DARK_SURFACE = "#12121a"
@@ -306,6 +307,160 @@ class StatusCard(QFrame):
         self._value_label.setText(value)
 
 
+class UpdateCheckWorker(QThread):
+    """Background thread — checks GitHub for a newer CachyVI release."""
+
+    update_available = Signal(object)  # ReleaseInfo
+    no_update = Signal()
+    error = Signal(str)
+
+    def run(self):
+        try:
+            release = check_for_update(include_prerelease=False)
+            if release:
+                self.update_available.emit(release)
+            else:
+                self.no_update.emit()
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Downloads an AppImage update in the background."""
+
+    progress = Signal(int)  # 0-100
+    finished = Signal(str)  # path to downloaded file
+    error = Signal(str)
+
+    def __init__(self, release: "ReleaseInfo", parent=None):
+        super().__init__(parent)
+        self._release = release
+
+    def run(self):
+        import tempfile
+        try:
+            dest = Path(tempfile.mkdtemp(prefix="cachyvi_update_"))
+            path = download_update(
+                self._release, dest,
+                on_progress=lambda cur, total: self.progress.emit(int(cur / total * 100) if total else 0),
+            )
+            self.finished.emit(str(path))
+        except Exception as exc:
+            self.error.emit(str(exc))
+
+
+class UpdateBanner(QFrame):
+    """Notification bar shown when a newer version is available."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._release = None
+        self.setVisible(False)
+        self.setStyleSheet(f"""
+            QFrame {{
+                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #1a1a3e, stop:1 #0d2847);
+                border: 1px solid {ACCENT_BLUE};
+                border-radius: 10px;
+                padding: 8px 16px;
+            }}
+        """)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 8, 16, 8)
+
+        self._icon = QLabel("⬆")
+        self._icon.setStyleSheet("font-size: 18px; border: none;")
+        layout.addWidget(self._icon)
+
+        self._label = QLabel("")
+        self._label.setStyleSheet(f"color: {TEXT_PRIMARY}; font-size: 13px; font-weight: 600; border: none;")
+        layout.addWidget(self._label)
+        layout.addStretch()
+
+        self._progress = QProgressBar()
+        self._progress.setFixedWidth(180)
+        self._progress.setVisible(False)
+        self._progress.setStyleSheet(f"""
+            QProgressBar {{
+                background: {DARK_SURFACE};
+                border: 1px solid {BORDER_COLOR};
+                border-radius: 4px;
+                height: 14px;
+                text-align: center;
+                color: {TEXT_PRIMARY};
+                font-size: 10px;
+            }}
+            QProgressBar::chunk {{
+                background: {ACCENT_GREEN};
+                border-radius: 3px;
+            }}
+        """)
+        layout.addWidget(self._progress)
+
+        self._update_btn = QPushButton("Download & Install")
+        self._update_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: {ACCENT_GREEN};
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 6px 16px;
+                font-weight: 700;
+                font-size: 12px;
+            }}
+            QPushButton:hover {{ background: #22c55e; }}
+        """)
+        self._update_btn.clicked.connect(self._start_download)
+        layout.addWidget(self._update_btn)
+
+        self._dismiss_btn = QPushButton("✕")
+        self._dismiss_btn.setFixedSize(28, 28)
+        self._dismiss_btn.setStyleSheet(f"""
+            QPushButton {{
+                background: transparent;
+                color: {TEXT_SECONDARY};
+                border: none;
+                font-size: 14px;
+            }}
+            QPushButton:hover {{ color: {TEXT_PRIMARY}; }}
+        """)
+        self._dismiss_btn.clicked.connect(lambda: self.setVisible(False))
+        layout.addWidget(self._dismiss_btn)
+
+    def show_update(self, release: "ReleaseInfo"):
+        self._release = release
+        self._label.setText(f"CachyVI {release.version} available — {release.name}")
+        self._update_btn.setVisible(True)
+        self._progress.setVisible(False)
+        self.setVisible(True)
+
+    def _start_download(self):
+        if not self._release:
+            return
+        self._update_btn.setVisible(False)
+        self._progress.setVisible(True)
+        self._progress.setValue(0)
+        self._label.setText(f"Downloading CachyVI {self._release.version}...")
+
+        self._dl_worker = UpdateDownloadWorker(self._release, self)
+        self._dl_worker.progress.connect(self._progress.setValue)
+        self._dl_worker.finished.connect(self._on_download_done)
+        self._dl_worker.error.connect(self._on_download_error)
+        self._dl_worker.start()
+
+    def _on_download_done(self, path: str):
+        self._progress.setValue(100)
+        self._label.setText("Update downloaded — restarting...")
+        QTimer.singleShot(500, lambda: apply_appimage_update(Path(path), restart=True))
+
+    def _on_download_error(self, msg: str):
+        self._label.setText(f"Update failed: {msg}")
+        self._update_btn.setVisible(True)
+        self._update_btn.setText("Retry")
+        self._progress.setVisible(False)
+
+
 class PlayTab(QWidget):
     """Main play tab — game path, launch button, session stats."""
 
@@ -323,6 +478,9 @@ class PlayTab(QWidget):
 
         logo = LogoWidget()
         layout.addWidget(logo, alignment=Qt.AlignCenter)
+
+        self._update_banner = UpdateBanner()
+        layout.addWidget(self._update_banner)
 
         path_group = QGroupBox("Game Location")
         path_layout = QHBoxLayout()
@@ -1056,7 +1214,8 @@ class CachyVIWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
 
-        tabs.addTab(PlayTab(self._config), "⬤  PLAY")
+        self._play_tab = PlayTab(self._config)
+        tabs.addTab(self._play_tab, "⬤  PLAY")
         tabs.addTab(SettingsTab(self._config), "⚙  SETTINGS")
         tabs.addTab(ModsTab(self._mod_manager), "🧩  MODS")
         tabs.addTab(BenchmarkTab(self._config), "📊  BENCHMARK")
@@ -1069,6 +1228,20 @@ class CachyVIWindow(QMainWindow):
         status_bar = QStatusBar()
         status_bar.showMessage(f"{APP_NAME} v{APP_VERSION} — NVIDIA Linux Launcher — Ready")
         self.setStatusBar(status_bar)
+
+        self._check_for_updates()
+
+    def _check_for_updates(self):
+        """Fire a background update check against GitHub releases."""
+        self._update_worker = UpdateCheckWorker(self)
+        self._update_worker.update_available.connect(self._on_update_found)
+        self._update_worker.start()
+
+    def _on_update_found(self, release):
+        self._play_tab._update_banner.show_update(release)
+        self.statusBar().showMessage(
+            f"{APP_NAME} v{APP_VERSION} — Update available: {release.version}", 10000
+        )
 
 
 def main():

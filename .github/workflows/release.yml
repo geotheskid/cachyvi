@@ -1,0 +1,152 @@
+name: Build & Release AppImage
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfuse2 \
+            libxcb-xinerama0 \
+            libxcb-cursor0 \
+            libxkbcommon-x11-0 \
+            libgl1-mesa-dev \
+            libglib2.0-0 \
+            desktop-file-utils
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build with PyInstaller
+        run: |
+          pyinstaller \
+            --name CachyVI \
+            --onedir \
+            --windowed \
+            --add-data "assets:assets" \
+            --hidden-import PySide6.QtSvg \
+            --hidden-import PySide6.QtSvgWidgets \
+            cachyvi.py
+
+      - name: Download linuxdeploy
+        run: |
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+
+      - name: Download linuxdeploy Python plugin
+        run: |
+          wget -q https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
+          chmod +x linuxdeploy-plugin-qt-x86_64.AppImage
+
+      - name: Prepare AppDir
+        run: |
+          mkdir -p AppDir/usr/bin
+          mkdir -p AppDir/usr/share/applications
+          mkdir -p AppDir/usr/share/icons/hicolor/256x256/apps
+          mkdir -p AppDir/usr/share/metainfo
+
+          # Copy the PyInstaller bundle
+          cp -r dist/CachyVI/* AppDir/usr/bin/
+
+          # Desktop entry
+          cat > AppDir/usr/share/applications/cachyvi.desktop << 'DESKTOP'
+          [Desktop Entry]
+          Name=CachyVI
+          Comment=GTA VI Linux Launcher for NVIDIA GPUs
+          Exec=CachyVI
+          Icon=cachyvi
+          Type=Application
+          Categories=Game;
+          Terminal=false
+          DESKTOP
+
+          # Copy icon (fallback to generated if no asset exists)
+          if [ -f assets/icons/cachyvi.png ]; then
+            cp assets/icons/cachyvi.png AppDir/usr/share/icons/hicolor/256x256/apps/cachyvi.png
+          else
+            # Generate a placeholder icon
+            python3 -c "
+          from PIL import Image, ImageDraw, ImageFont
+          img = Image.new('RGBA', (256, 256), (10, 10, 15, 255))
+          d = ImageDraw.Draw(img)
+          d.rounded_rectangle([10, 10, 246, 246], radius=32, fill=(26, 26, 40, 255), outline=(99, 102, 241, 255), width=3)
+          try:
+              font = ImageFont.truetype('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 48)
+          except:
+              font = ImageFont.load_default()
+          d.text((128, 100), 'CachyVI', fill=(99, 102, 241, 255), font=font, anchor='mm')
+          d.text((128, 155), 'NVIDIA', fill=(16, 185, 129, 255), font=font, anchor='mm')
+          img.save('AppDir/usr/share/icons/hicolor/256x256/apps/cachyvi.png')
+          "
+          fi
+
+          # Symlink for linuxdeploy
+          cp AppDir/usr/share/icons/hicolor/256x256/apps/cachyvi.png AppDir/cachyvi.png
+          cp AppDir/usr/share/applications/cachyvi.desktop AppDir/cachyvi.desktop
+
+      - name: Build AppImage
+        run: |
+          export ARCH=x86_64
+          ./linuxdeploy-x86_64.AppImage \
+            --appdir AppDir \
+            --output appimage \
+            --desktop-file AppDir/cachyvi.desktop \
+            --icon-file AppDir/cachyvi.png \
+            || true
+
+          # Rename to consistent name
+          mv CachyVI-*.AppImage CachyVI-x86_64.AppImage 2>/dev/null || true
+
+          # If linuxdeploy failed, build manually with appimagetool
+          if [ ! -f CachyVI-x86_64.AppImage ]; then
+            # Write AppRun
+            cat > AppDir/AppRun << 'APPRUN'
+          #!/bin/bash
+          SELF=$(readlink -f "$0")
+          HERE=${SELF%/*}
+          export PATH="${HERE}/usr/bin:${PATH}"
+          export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH}"
+          exec "${HERE}/usr/bin/CachyVI" "$@"
+          APPRUN
+            chmod +x AppDir/AppRun
+
+            wget -q https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+            chmod +x appimagetool-x86_64.AppImage
+            ARCH=x86_64 ./appimagetool-x86_64.AppImage AppDir CachyVI-x86_64.AppImage
+          fi
+
+      - name: Generate SHA-256 checksum
+        run: |
+          sha256sum CachyVI-x86_64.AppImage > CachyVI-x86_64.AppImage.sha256
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            CachyVI-x86_64.AppImage
+            CachyVI-x86_64.AppImage.sha256
+          generate_release_notes: true
+          draft: false
+          prerelease: false
