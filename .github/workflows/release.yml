@@ -39,6 +39,10 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
 
+      - name: Ensure asset directories exist
+        run: |
+          mkdir -p assets/icons assets/themes assets/fonts
+
       - name: Build with PyInstaller
         run: |
           pyinstaller \
