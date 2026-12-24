@@ -353,10 +353,10 @@ def _setup_prefix(runner: RunnerInfo, prefix_path: Path) -> list[str]:
     pfx_sys32 = prefix_path / "pfx" / "drive_c" / "windows" / "system32"
     pfx_sys32.mkdir(parents=True, exist_ok=True)
 
-    # Proton-CachyOS protonfixes looks for upscaler_files/ during prefix init.
-    # Create it preemptively so the FSR4 validation stage doesn't error out.
-    upscaler_dir = prefix_path / "upscaler_files"
-    upscaler_dir.mkdir(parents=True, exist_ok=True)
+    # NOTE: Do NOT create upscaler_files here — Proton-CachyOS protonfixes
+    # expects it as a FILE it can read version info from. Creating it as a
+    # directory causes [Errno 21] Is a directory and kills FSR4 setup.
+    # Let protonfixes create and manage upscaler_files on its own.
 
     critical_dlls = [
         "dxgi.dll",           # DXVK swap chain
@@ -771,8 +771,8 @@ def launch_game(config: Config, on_status: Optional[Callable[[str], None]] = Non
         pfx_user_reg = prefix_path / "pfx" / "user.reg"
         is_first_run = not pfx_user_reg.exists()
         if is_first_run:
-            health_ticks = 120  # 60 seconds for first-time prefix bootstrap
-            status(f"Process spawned (PID {process.pid}) — first run, bootstrapping prefix (this takes a minute)...")
+            health_ticks = 240  # 120 seconds for first-time prefix bootstrap (protonfixes runs multiple passes)
+            status(f"Process spawned (PID {process.pid}) — first run, bootstrapping prefix (this takes 1-2 minutes)...")
         else:
             health_ticks = 16  # 8 seconds for subsequent launches
             status(f"Process spawned (PID {process.pid}) — verifying it stays alive...")
