@@ -384,7 +384,7 @@ class UpdateBanner(QFrame):
         self._progress.setStyleSheet(f"""
             QProgressBar {{
                 background: {DARK_SURFACE};
-                border: 1px solid {BORDER_COLOR};
+                border: 1px solid {DARK_BORDER};
                 border-radius: 4px;
                 height: 14px;
                 text-align: center;
