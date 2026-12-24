@@ -77,10 +77,5 @@ def inspect(exe: Path) -> ExeInfo:
     except (OSError, ValueError, struct.error, IndexError) as e:
         return _bad("The game file can't be read", f"{exe.name}: {e}")
 
-    if console:
-        info = _bad("This is an Xbox build, not a PC game",
-                    "It was compiled for the Xbox console system. Proton only runs Windows PC games, "
-                    "so no setting or Proton version will start it. "
-                    "If you own the game on console, stream it with Remote Play instead.", "console")
-        return info
-    return ExeInfo(True, bits=64 if is64 else 32, imports=imports)
+    return ExeInfo(True, bits=64 if is64 else 32, imports=imports,
+                   kind="console" if console else "windows")

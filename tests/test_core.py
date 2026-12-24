@@ -23,9 +23,9 @@ def test_normal_game_passes(tmp_path):
 
 
 @pytest.mark.parametrize("kw", [{"imports": ("d3d12_xs.dll",)}, {"extra": b"x64/Gaming.Xbox.Scarlett.x64/a.pdb"}])
-def test_console_build_is_named_as_such(tmp_path, kw):
+def test_console_build_is_tagged_but_allowed(tmp_path, kw):
     info = preflight.inspect(make_exe(tmp_path / "a.exe", **kw))
-    assert not info.ok and info.kind == "console"
+    assert info.ok and info.kind == "console"
 
 
 @pytest.mark.parametrize("data", [b"", b"MZ", b"\x7fELF" + b"\0" * 200, b"MZ" + b"\xff" * 400])
@@ -57,11 +57,11 @@ def test_clean_exit_without_a_game_is_not_success(config, proton):
     assert not out.ok and out.title == "The game never opened"
 
 
-def test_console_build_never_reaches_proton(config, proton, tmp_path):
-    proton(f"touch {tmp_path}/ran")
+def test_console_build_still_launches(config, proton, tmp_path):
+    proton(RUN_GAME.format(2))
     make_exe(config.executable, ("d3d12_xs.dll",))
     out = engine.Session(config).run()
-    assert out.kind == "console" and not (tmp_path / "ran").exists() and not config.prefix.exists()
+    assert out.ok
 
 
 def test_stop_closes_the_game_and_removes_mods(config, proton, tmp_path):
@@ -253,11 +253,12 @@ def test_window_play_cycle(config, proton):
         states.add(w.home._play.text())
     assert w.home._failure.isHidden(), (w.home._fail_title.text(), w.home._fail_detail.text())
     assert states >= {"Cancel", "Stop game"} and w.home._play.text() == "Play"
+    # Console-tagged builds now launch like any other game
     make_exe(config.executable, ("d3d12_xs.dll",))
     w.home._on_play()
     while w.home.busy and time.monotonic() < end + 10:
         spin(50)
-    assert not w.home._failure.isHidden() and "Xbox" in w.home._fail_title.text()
+    assert w.home._failure.isHidden()
     w.close()
 
 
